@@ -1,0 +1,383 @@
+openapi: 3.0.3
+info:
+  title: SLA Tracking Dashboard API
+  version: 0.2.0
+  description: |
+    REST API for tickets and current SLA dashboard metrics.
+
+    All timestamps are UTC and serialized as ISO 8601 date-time values.
+    SLA due timestamps, SLA classifications, overdue flags, resolved-late
+    flags, and data-quality reasons are derived by the server on every
+    response. Ticket-level and dashboard classifications use the same
+    canonical evaluator.
+servers:
+  - url: http://localhost:8000
+    description: Local development
+tags:
+  - name: health
+    description: Service health
+  - name: tickets
+    description: Ticket CRUD and SLA-enriched ticket views
+  - name: dashboard
+    description: Current SLA dashboard metrics
+
+paths:
+  /api/health:
+    get:
+      tags: [health]
+      summary: Check service health
+      operationId: getHealth
+      responses:
+        '200':
+          description: Service is running
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Health'
+
+  /api/tickets:
+    get:
+      tags: [tickets]
+      summary: List all tickets
+      description: Returns every ticket ordered by creation time descending.
+      operationId: listTickets
+      responses:
+        '200':
+          description: Tickets with derived SLA values
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/Ticket'
+    post:
+      tags: [tickets]
+      summary: Create a ticket
+      description: |
+        Creates a ticket with status `open`, a server-generated UTC creation
+        timestamp, and no resolution timestamp. New tickets MUST supply a
+        valid priority.
+      operationId: createTicket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketCreate'
+      responses:
+        '201':
+          description: Ticket created
+          headers:
+            Location:
+              description: URL of the created ticket
+              required: true
+              schema:
+                type: string
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '422':
+          description: Request validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/tickets/{ticket_id}:
+    parameters:
+      - name: ticket_id
+        in: path
+        required: true
+        description: Ticket identifier
+        schema:
+          type: integer
+          minimum: 1
+    get:
+      tags: [tickets]
+      summary: Get one ticket
+      operationId: getTicket
+      responses:
+        '200':
+          description: Ticket with derived SLA values
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '404':
+          description: Ticket not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+    patch:
+      tags: [tickets]
+      summary: Update a ticket
+      description: |
+        Updates editable ticket fields. Priority changes recalculate the SLA
+        due timestamp from the original creation time. Entering `resolved`
+        records the resolution timestamp; leaving `resolved` clears it.
+      operationId: updateTicket
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TicketUpdate'
+      responses:
+        '200':
+          description: Updated ticket with derived SLA values
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Ticket'
+        '404':
+          description: Ticket not found
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+        '422':
+          description: Request validation failed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
+
+  /api/dashboard/sla:
+    get:
+      tags: [dashboard]
+      summary: Get current SLA dashboard metrics
+      description: |
+        Returns metrics evaluated at the current server time. When no tickets
+        exist, all counts are zero and `compliance_percentage` is null.
+        `within_sla + overdue + resolved_late + data_quality_exceptions`
+        always equals `total_tickets`.
+      operationId: getSlaDashboard
+      responses:
+        '200':
+          description: Current SLA metrics
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/DashboardSummary'
+
+components:
+  schemas:
+    Priority:
+      type: string
+      description: SLA priority determines the calendar-hour window. Required for new tickets.
+      enum: [critical, high, medium, low]
+
+    TicketPriority:
+      type: string
+      nullable: true
+      description: |
+        Priority exposed on a ticket response. Null when a legacy or manually
+        inserted ticket has a missing or unrecognized priority; such tickets
+        receive `data_quality_exception` classification.
+      enum: [critical, high, medium, low]
+
+    Status:
+      type: string
+      description: Only `resolved` is exempt from overdue evaluation.
+      enum: [open, in_progress, resolved]
+
+    SlaClassification:
+      type: string
+      description: |
+        Canonical SLA classification produced by the shared evaluator.
+        `within_sla` and `resolved_on_time` both roll up into the dashboard
+        `within_sla` count.
+      enum:
+        - within_sla
+        - overdue
+        - resolved_on_time
+        - resolved_late
+        - data_quality_exception
+
+    DataQualityReason:
+      type: string
+      nullable: true
+      description: |
+        Present only when `sla_classification` is `data_quality_exception`.
+        If both a missing/invalid priority and a missing resolution timestamp
+        apply, `missing_or_invalid_priority` takes precedence because no due
+        timestamp can be derived.
+      enum:
+        - missing_or_invalid_priority
+        - missing_resolution_timestamp
+
+    TicketCreate:
+      type: object
+      additionalProperties: false
+      required: [subject, priority]
+      properties:
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 5000
+          nullable: true
+        priority:
+          $ref: '#/components/schemas/Priority'
+
+    TicketUpdate:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 5000
+          nullable: true
+        priority:
+          $ref: '#/components/schemas/Priority'
+        status:
+          $ref: '#/components/schemas/Status'
+
+    Ticket:
+      type: object
+      required:
+        - id
+        - subject
+        - description
+        - priority
+        - status
+        - created_at
+        - resolved_at
+        - updated_at
+        - sla_due_at
+        - sla_classification
+        - data_quality_reason
+        - is_overdue
+        - is_resolved_late
+      properties:
+        id:
+          type: integer
+          minimum: 1
+        subject:
+          type: string
+          minLength: 1
+          maxLength: 200
+        description:
+          type: string
+          maxLength: 5000
+          nullable: true
+        priority:
+          $ref: '#/components/schemas/TicketPriority'
+        status:
+          $ref: '#/components/schemas/Status'
+        created_at:
+          type: string
+          format: date-time
+          description: Immutable UTC creation timestamp and SLA anchor.
+        resolved_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            Most recent UTC transition into resolved; null otherwise. A
+            resolved legacy ticket may also have null here, in which case it
+            is a data-quality exception.
+        updated_at:
+          type: string
+          format: date-time
+          description: Last successful update in UTC.
+        sla_due_at:
+          type: string
+          format: date-time
+          nullable: true
+          description: |
+            UTC due timestamp derived from created_at and priority. Null only
+            when priority is missing or unrecognized.
+        sla_classification:
+          $ref: '#/components/schemas/SlaClassification'
+        data_quality_reason:
+          $ref: '#/components/schemas/DataQualityReason'
+        is_overdue:
+          type: boolean
+          description: |
+            True only when sla_classification is `overdue`; always false for
+            resolved and data-quality tickets.
+        is_resolved_late:
+          type: boolean
+          description: |
+            True only when sla_classification is `resolved_late`; always
+            false when resolution evidence is missing or priority is invalid.
+
+    DashboardSummary:
+      type: object
+      required:
+        - total_tickets
+        - within_sla
+        - overdue
+        - resolved_late
+        - data_quality_exceptions
+        - compliance_percentage
+        - generated_at
+      properties:
+        total_tickets:
+          type: integer
+          minimum: 0
+          description: All tickets, including resolved tickets and data-quality exceptions.
+        within_sla:
+          type: integer
+          minimum: 0
+          description: |
+            Tickets classified as `within_sla` or `resolved_on_time`.
+        overdue:
+          type: integer
+          minimum: 0
+          description: Tickets classified as `overdue`; resolved tickets are excluded.
+        resolved_late:
+          type: integer
+          minimum: 0
+          description: Tickets classified as `resolved_late`.
+        data_quality_exceptions:
+          type: integer
+          minimum: 0
+          description: |
+            Tickets classified as `data_quality_exception` because priority is
+            missing/unrecognized or resolution evidence is missing.
+        compliance_percentage:
+          type: number
+          format: float
+          minimum: 0
+          maximum: 100
+          nullable: true
+          description: |
+            Within-SLA tickets divided by total tickets, rounded to one
+            decimal; null when total is zero. Data-quality exceptions remain
+            in the denominator and lower compliance rather than being counted
+            as compliant.
+        generated_at:
+          type: string
+          format: date-time
+          description: UTC server time used for evaluation.
+
+    Health:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok]
+
+    Error:
+      type: object
+      required: [detail]
+      properties:
+        detail:
+          oneOf:
+            - type: string
+            - type: array
+              items:
+                type: object
+                additionalProperties: true
